@@ -62,8 +62,13 @@
 </div>
 <div class="container" id="main-container">
     <div id="view-add" class="card">
-        <button onclick="startScan()" style="background:#8e44ad; margin-bottom:15px;" data-es="📷 ESCANEAR CÓDIGO" data-en="📷 SCAN BARCODE">📷 ESCANEAR CÓDIGO</button>
-        <div id="video-container"></div>
+        <button id="scan-btn" onclick="startScan()" style="background:#8e44ad; margin-bottom:15px;" data-es="📷 ESCANEAR CÓDIGO" data-en="📷 SCAN BARCODE">📷 ESCANEAR CÓDIGO</button>
+        <div id="video-container" style="position:relative;">
+            <video id="scan-video" playsinline muted style="display:block;"></video>
+            <div style="position:absolute; left:10%; right:10%; top:45%; height:3px; background:#e74c3c; box-shadow:0 0 8px #e74c3c;"></div>
+            <button onclick="stopScan()" style="position:absolute; top:8px; right:8px; width:auto; padding:6px 12px; background:rgba(0,0,0,.6); font-size:14px;">✕</button>
+            <div id="scan-hint" style="position:absolute; bottom:8px; left:0; right:0; text-align:center; color:#fff; font-size:13px; text-shadow:0 1px 2px #000;">Apunta al código de barras</div>
+        </div>
         <div class="form-group">
             <label data-es="Código UPC / Barcode" data-en="UPC Code / Barcode">Código UPC / Barcode</label>
             <input id="upc" type="text" placeholder="..." onchange="handleUPCChange(this.value)" />
@@ -347,53 +352,211 @@ window.deleteItem = async (id) => {
     const res = await Swal.fire({ title:'¿Eliminar?', showCancelButton:true });
     if (res.isConfirmed) await deleteDoc(doc(db,"inventory",id));
 };
+/* ================= BÚSQUEDA DE UPC ================= */
+// Índices de dictionary.*.categories (0 = "-- SELECCIONAR --").
+const CATEGORY_KEYWORDS = [
+    [1, ["fruit", "vegetable", "produce", "fruta", "verdura", "salad", "legume"]],
+    [2, ["meat", "poultry", "chicken", "beef", "pork", "deli", "sausage", "ham", "fish", "seafood", "carne", "pollo", "jamon"]],
+    [3, ["dair", "milk", "cheese", "yogurt", "egg", "butter", "cream", "lacteo", "leche", "queso", "huevo"]],
+    [4, ["frozen", "ice-cream", "ice cream", "congelado"]],
+    [6, ["flour", "baking", "sugar", "spice", "seasoning", "harina", "azucar", "especia", "condiment"]],
+    [7, ["clean", "detergent", "laundry", "household", "paper", "toilet", "tissue", "soap", "shampoo",
+         "personal care", "health & beauty", "dish", "trash", "limpieza", "jabon"]],
+    [5, ["beverage", "drink", "soda", "snack", "cereal", "pasta", "rice", "canned", "sauce", "coffee", "tea",
+         "grocery", "bread", "cookie", "chocolate", "juice", "water", "oil", "spread", "nut", "cracker", "chip",
+         "food items", "foods"]],
+];
+
+// parts: de la categoría MÁS específica a la más general (luego el nombre).
+// Así "fruit-yogurts" gana por "yogurt" antes que por "fruit", y "shampoo" no cuenta como "ham".
+function guessCategoryIndex(parts) {
+    for (const part of parts) {
+        const t = (part || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
+        const tokens = t.split(/[^a-z]+/).filter(Boolean);
+        let best = null;
+        for (const [idx, words] of CATEGORY_KEYWORDS) {
+            for (const w of words) {
+                const pos = (w.includes(" ") || w.includes("-")) ? (t.includes(w) ? tokens.length : -1)
+                    : tokens.findLastIndex(tok => tok.startsWith(w));
+                // Dentro de una misma etiqueta, gana la palabra más a la derecha ("fruit yogurts" → yogurt).
+                if (pos >= 0 && (!best || pos > best.pos)) best = { idx, pos };
+            }
+        }
+        if (best) return best.idx;
+    }
+    return 0;
+}
+
+function fillFromWeb(name, categoryParts, source) {
+    document.getElementById('product').value = name;
+    const idx = guessCategoryIndex([...categoryParts, name]);
+    if (idx) document.getElementById('category').selectedIndex = idx;
+    Swal.fire({ icon: 'success', title: 'Encontrado', text: `${name} (${source})`, timer: 1300, showConfirmButton: false });
+}
+
+// UPC-A leído como EAN-13 trae un 0 delante: probamos ambas formas.
+function upcVariants(code) {
+    const c = code.replace(/\D/g, "");
+    const v = [c];
+    if (c.length === 13 && c.startsWith("0")) v.push(c.slice(1));
+    if (c.length === 12) v.push("0" + c);
+    return v;
+}
+
+async function lookupOpenFoodFacts(code) {
+    const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${code}.json?fields=product_name,product_name_es,brands,categories_tags,quantity`);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data.status !== 1) return null;
+    const p = data.product;
+    const base = p.product_name_es || p.product_name;
+    if (!base) return null;
+    const brand = (p.brands || "").split(",")[0].trim();
+    const name = [brand && !base.toLowerCase().includes(brand.toLowerCase()) ? brand : "", base, p.quantity || ""].filter(Boolean).join(" ");
+    // Las etiquetas de Open Food Facts van de general a específica: se invierten.
+    return { name, category: (p.categories_tags || []).map(c => c.replace(/^[a-z]{2}:/, "")).reverse() };
+}
+
+// UPCitemdb (buena cobertura en EE. UU., incluye no-comida) vía Netlify Function: no permite llamadas directas desde el navegador.
+async function lookupUPCitemdb(code) {
+    const res = await fetch(`/api/upc?code=${encodeURIComponent(code)}`);
+    if (res.status === 429) throw new Error("Límite diario de búsquedas alcanzado");
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (!d.found) return null;
+    // "Food, Beverages & Tobacco > Food Items > Dairy Products > Yogurt": la última es la más específica.
+    return { name: d.title, category: (d.category || "").split(">").map(s => s.trim()).reverse() };
+}
+
 window.handleUPCChange = async (upc) => {
+    upc = (upc || "").trim();
     if (!upc) return;
 
-    // 1. BUSCAR EN FIREBASE (Tu Inventario)
+    // 1. Tu inventario
     try {
-        const docRef = doc(db, "inventory", upc);
-        const docSnap = await getDoc(docRef);
-
-        if (docSnap.exists()) {
-            const data = docSnap.data();
-            // Llenar el formulario con tus datos guardados
-            document.getElementById('product').value = data.name || "";
-            document.getElementById('category').value = data.category || "";
-            document.getElementById('qty').value = data.qty || 0;
-            document.getElementById('min').value = data.min || 0;
-            document.getElementById('max').value = data.max || 0;
-            document.getElementById('expiry').value = data.expiry || "";
-            
-            Swal.fire({ icon: 'info', title: 'Producto en Inventario', timer: 1000, showConfirmButton: false });
-            return; // Detener búsqueda si ya lo tenemos
+        for (const code of upcVariants(upc)) {
+            const docSnap = await getDoc(doc(db, "inventory", code));
+            if (docSnap.exists()) {
+                const data = docSnap.data();
+                document.getElementById('upc').value = code;
+                document.getElementById('product').value = data.name || "";
+                document.getElementById('category').value = data.category || "";
+                document.getElementById('qty').value = data.qty || 0;
+                document.getElementById('min').value = data.min || 0;
+                document.getElementById('max').value = data.max || 0;
+                document.getElementById('expiry').value = data.expiry || "";
+                Swal.fire({ icon: 'info', title: 'Producto en Inventario', text: 'Ajusta el stock y guarda', timer: 1300, showConfirmButton: false });
+                return;
+            }
         }
     } catch (err) {
         console.error("Error buscando en Firebase:", err);
     }
 
-    // 2. BUSCAR EN OPEN FOOD FACTS (Si no está en Firebase)
-    try {
-        const res = await fetch(`https://world.openfoodfacts.org/api/v0/product/${upc}.json`);
-        const data = await res.json();
-
-        if (data.status === 1) {
-            const prod = data.product;
-            document.getElementById('product').value = prod.product_name || prod.product_name_es || "Producto Desconocido";
-            
-            // Intentar mapear categoría de OpenFood (opcional)
-            if (prod.categories_tags && prod.categories_tags.length > 0) {
-                console.log("Categoría sugerida:", prod.categories_tags[0]);
+    // 2. Open Food Facts y 3. UPCitemdb
+    Swal.fire({ title: 'Buscando producto…', didOpen: () => Swal.showLoading(), allowOutsideClick: false });
+    const sources = [["Open Food Facts", lookupOpenFoodFacts], ["UPCitemdb", lookupUPCitemdb]];
+    let lastError = null;
+    for (const [label, fn] of sources) {
+        for (const code of upcVariants(upc)) {
+            try {
+                const hit = await fn(code);
+                if (hit) return fillFromWeb(hit.name, hit.category, label);
+            } catch (err) {
+                console.error(`Error en ${label}:`, err);
+                lastError = err;
             }
+        }
+    }
+    Swal.fire({ icon: 'warning', title: 'No encontrado',
+        text: lastError ? lastError.message : 'Ingresa los datos manualmente', timer: 2000 });
+};
 
-            Swal.fire({ icon: 'success', title: 'Encontrado en Web', timer: 1000, showConfirmButton: false });
+/* ================= ESCÁNER (cámara) ================= */
+// Chrome en Android trae BarcodeDetector (rápido y sin librerías). Si no existe, se carga ZXing.
+let scanStream = null, scanActive = false, zxingControls = null;
+const SCAN_FORMATS = ["ean_13", "ean_8", "upc_a", "upc_e"];
+
+function loadScript(src) {
+    return new Promise((ok, fail) => {
+        const s = document.createElement("script");
+        s.src = src; s.onload = ok; s.onerror = () => fail(new Error("No se pudo cargar el lector"));
+        document.head.appendChild(s);
+    });
+}
+
+function onScanned(code) {
+    if (!scanActive) return;
+    if (navigator.vibrate) navigator.vibrate(80);
+    stopScan();
+    document.getElementById('upc').value = code;
+    handleUPCChange(code);
+}
+
+window.stopScan = () => {
+    scanActive = false;
+    if (zxingControls) { try { zxingControls.reset(); } catch {} zxingControls = null; }
+    if (scanStream) { scanStream.getTracks().forEach(t => t.stop()); scanStream = null; }
+    document.getElementById('video-container').style.display = 'none';
+    document.getElementById('scan-btn').style.display = 'block';
+};
+
+window.startScan = async () => {
+    if (scanActive) return;
+    const video = document.getElementById('scan-video');
+    if (!navigator.mediaDevices?.getUserMedia) {
+        return Swal.fire({ icon: 'error', title: 'Cámara no disponible', text: 'Abre la app con https:// en Chrome.' });
+    }
+    scanActive = true;
+    document.getElementById('video-container').style.display = 'block';
+    document.getElementById('scan-btn').style.display = 'none';
+
+    try {
+        let native = false;
+        if ("BarcodeDetector" in window) {
+            const supported = await BarcodeDetector.getSupportedFormats();
+            native = SCAN_FORMATS.some(f => supported.includes(f));
+        }
+        if (native) {
+            scanStream = await navigator.mediaDevices.getUserMedia({
+                video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false
+            });
+            video.srcObject = scanStream;
+            await video.play();
+            const supported = await BarcodeDetector.getSupportedFormats();
+            const detector = new BarcodeDetector({ formats: SCAN_FORMATS.filter(f => supported.includes(f)) });
+            const tick = async () => {
+                if (!scanActive) return;
+                try {
+                    const found = await detector.detect(video);
+                    if (found.length) return onScanned(found[0].rawValue);
+                } catch {}
+                setTimeout(tick, 150);
+            };
+            tick();
         } else {
-            Swal.fire({ icon: 'warning', title: 'No encontrado', text: 'Ingresa los datos manualmente', timer: 1500 });
+            await loadScript("https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js");
+            const hints = new Map();
+            hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS, [
+                ZXing.BarcodeFormat.EAN_13, ZXing.BarcodeFormat.EAN_8, ZXing.BarcodeFormat.UPC_A, ZXing.BarcodeFormat.UPC_E
+            ]);
+            const reader = new ZXing.BrowserMultiFormatReader(hints);
+            zxingControls = reader;
+            await reader.decodeFromConstraints(
+                { video: { facingMode: { ideal: "environment" } }, audio: false }, video,
+                (result) => { if (result) onScanned(result.getText()); }
+            );
+            scanStream = video.srcObject;
         }
     } catch (err) {
-        console.error("Error buscando en OpenFoodFacts:", err);
+        stopScan();
+        const denied = err && (err.name === "NotAllowedError" || err.name === "SecurityError");
+        Swal.fire({ icon: 'error', title: denied ? 'Permiso de cámara denegado' : 'No se pudo abrir la cámara',
+            text: denied ? 'Permite la cámara para xaviapps.com en los ajustes del navegador.' : err.message });
     }
 };
+
+document.addEventListener("visibilitychange", () => { if (document.hidden && scanActive) stopScan(); });
 
 /* ================= RENDERIZADO DINÁMICO ================= */
 function renderList() {
