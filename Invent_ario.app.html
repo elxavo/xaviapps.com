@@ -38,9 +38,21 @@
 </head>
 <body>
 
+<!-- Pantalla de acceso: solo las cuentas permitidas en las reglas de Firestore ven la despensa. -->
+<div id="login-screen" style="position:fixed; inset:0; z-index:5000; background:var(--bg); display:flex; align-items:center; justify-content:center; padding:20px;">
+    <div class="card" style="max-width:360px; width:100%; text-align:center; border-left:none;">
+        <h2 style="margin-top:0;">🛒 Velastegui Pantry</h2>
+        <p id="login-msg" style="color:#666;">Inicia sesión para ver la despensa.</p>
+        <button id="login-btn" onclick="login()" style="display:none;">Entrar con Google</button>
+    </div>
+</div>
+
 <header>
     <span data-es="ASISTENTE DE COMPRAS" data-en="SHOPPER ASSISTANT">ASISTENTE DE COMPRAS</span>
-    <button onclick="toggleLanguage()" style="width: auto; padding: 5px 10px; font-size: 12px; background: var(--accent);">EN/ES</button>
+    <span style="display:flex; gap:6px;">
+        <button onclick="toggleLanguage()" style="width: auto; padding: 5px 10px; font-size: 12px; background: var(--accent);">EN/ES</button>
+        <button onclick="logout()" title="Cerrar sesión" style="width: auto; padding: 5px 10px; font-size: 12px; background: #7f8c8d;">⎋</button>
+    </span>
 </header>
 <div id="stats-bar" class="card" style="display:flex; justify-content: space-around; background: var(--primary); color: white; padding: 10px; margin-bottom: 10px;">
     <div style="text-align:center;">
@@ -88,24 +100,18 @@
         <div id="inventory-list"></div>
     </div>
 </div>
+<!-- El Chef ya no llama a Gemini desde el navegador (la clave quedaba pública): ahora vive en Xavis. -->
 <div id="chef-section" class="card" style="margin-top:20px; background: #fffde7; border: 1px solid #fbc02d;">
-    <h3 style="color: #f57f17; display: flex; align-items: center; gap: 10px;">
-        👨‍🍳 Chef Xavier <small style="font-size: 0.5em; background: #fbc02d; padding: 2px 5px; border-radius: 5px;">PRO</small>
+    <h3 style="color: #f57f17; display: flex; align-items: center; gap: 10px; margin-top:0;">
+        👨‍🍳 Chef Xavier <small style="font-size: 0.5em; background: #fbc02d; padding: 2px 5px; border-radius: 5px;">EN XAVIS</small>
     </h3>
-    <div style="display: flex; gap: 8px; margin-bottom: 10px;">
-        <input type="text" id="chef-prompt" placeholder="¿Qué tipo de comida se te antoja? (Ej: Ecuatoriana)" style="flex: 2;">
-        <button onclick="askChefSuggestion()" style="background: #f57f17; flex: 1;">Sugerir</button>
-    </div>
-    <div style="display: flex; gap: 8px;">
-        <input type="text" id="recipe-request" placeholder="¿Qué deseas preparar exactamente?" style="flex: 2;">
-        <button onclick="getSpecificRecipe()" style="background: #ef6c00; flex: 1;">Receta y Faltantes</button>
-    </div>
-    <div id="chef-response" style="margin-top: 15px; font-size: 0.9em; line-height: 1.4; color: #333; max-height: 300px; overflow-y: auto;"></div>
+    <div style="font-size:0.9em; line-height:1.4;">Pídeselo a Xavis por voz: «¿Qué puedo cocinar con lo que tengo?» o «Dame una receta de seco de pollo y dime qué me falta».</div>
 </div>
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-app.js";
 import { getFirestore, collection, doc, setDoc, updateDoc, deleteDoc, increment, onSnapshot, getDoc } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-firestore.js";
+import { getAuth, GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signInWithRedirect, getRedirectResult, signOut } from "https://www.gstatic.com/firebasejs/10.12.4/firebase-auth.js";
 
 /* ================= FIREBASE ================= */
 const firebaseConfig = {
@@ -126,11 +132,55 @@ let currentView = 'inventory';
 let inventoryData = [];
 let currentLang = 'ES';
 
-/* ================= GEMINI ================= */
-// ⚠️ RECOMENDACIÓN: mover esto a backend en producción
-const GEMINI_API_KEY = "AIzaSyDWSwfKisvYTCj4hyNiHVFyq_HYkqfeCak";
+/* ================= LOGIN ================= */
+// La seguridad real está en las reglas de Firestore: solo los emails permitidos pueden leer/escribir.
+const auth = getAuth(app);
+const provider = new GoogleAuthProvider();
+provider.setCustomParameters({ prompt: "select_account" });
+let unsubscribe = null;
 
-const GEMINI_FLASH = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${GEMINI_API_KEY}`;
+function showLogin(msg) {
+    document.getElementById('login-screen').style.display = 'flex';
+    document.getElementById('login-msg').innerText = msg;
+    document.getElementById('login-btn').style.display = 'block';
+}
+
+window.login = async () => {
+    try {
+        await signInWithPopup(auth, provider);
+    } catch (e) {
+        // En algunos móviles el popup se bloquea: se usa redirección.
+        if (e.code === 'auth/popup-blocked' || e.code === 'auth/operation-not-supported-in-this-environment') {
+            return signInWithRedirect(auth, provider);
+        }
+        if (e.code !== 'auth/popup-closed-by-user') showLogin("No se pudo iniciar sesión: " + e.message);
+    }
+};
+
+window.logout = () => signOut(auth);
+
+getRedirectResult(auth).catch(e => showLogin("No se pudo iniciar sesión: " + e.message));
+
+onAuthStateChanged(auth, user => {
+    if (unsubscribe) { unsubscribe(); unsubscribe = null; }
+    if (!user) {
+        inventoryData = [];
+        renderList();
+        return showLogin("Inicia sesión para ver la despensa.");
+    }
+    document.getElementById('login-screen').style.display = 'none';
+    unsubscribe = onSnapshot(col, snap => {
+        inventoryData = snap.docs.map(d => ({ id:d.id, ...d.data() }));
+        renderList();
+    }, err => {
+        if (err.code === 'permission-denied') {
+            showLogin(`La cuenta ${user.email} no tiene acceso a esta despensa. Pide que la añadan o entra con otra cuenta.`);
+            signOut(auth);
+        } else {
+            console.error(err);
+        }
+    });
+});
 
 /* ================= DICCIONARIO ================= */
 const dictionary = {
@@ -434,68 +484,6 @@ window.exportToCSV = () => {
     a.click();
 };
 
-onSnapshot(col, snap => {
-    inventoryData = snap.docs.map(d => ({ id:d.id, ...d.data() }));
-    renderList();
-});
-
-/* ================= CHEF AI ================= */
-
-// 🔥 SUGERENCIAS (FLASH rápido)
-window.askChefSuggestion = async () => {
-    const promptUser = document.getElementById('chef-prompt').value.trim();
-    if (!promptUser) return;
-
-    const responseDiv = document.getElementById('chef-response');
-    responseDiv.innerHTML = "👨‍🍳 Analizando stock...";
-
-    try {
-        const res = await fetch(GEMINI_FLASH, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                contents: [{
-                    parts: [{ text: `Eres un chef práctico. Inventario: ${getInventoryContext()}. Sugiere 3 platos ${promptUser} en español.` }]
-                }]
-            })
-        });
-
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error?.message || "Error en API");
-
-        responseDiv.innerHTML = safeText(data).replace(/\n/g, "<br>");
-    } catch (e) {
-        responseDiv.innerHTML = `<span style="color:red;">Error: ${e.message}</span>`;
-    }
-};
-
-// Receta detallada usando el mismo modelo Flash para ahorrar tokens
-window.getSpecificRecipe = async () => {
-    const dish = document.getElementById('recipe-request').value.trim();
-    if (!dish) return Swal.fire("¿Qué quieres cocinar?");
-
-    const div = document.getElementById('chef-response');
-    div.innerHTML = "👨‍🍳 Generando receta ...";
-
-    try {
-        const res = await fetch(GEMINI_FLASH, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                contents: [{
-                    parts: [{ text: `Chef experto. Inventario: ${getInventoryContext()}. Crea receta para: ${dish}. Incluye: 1. Pasos. 2. 🛒 NECESITAS COMPRAR (solo lo que no está en el inventario).` }]
-                }]
-            })
-        });
-
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error?.message || "Error en API");
-
-        div.innerHTML = safeText(data).replace(/\n/g, "<br>");
-    } catch (e) {
-        div.innerHTML = `<span style="color:red;">Error: ${e.message}</span>`;
-    }
-};
 document.addEventListener('DOMContentLoaded', () => {
     // Inicializa las categorías según el idioma actual
     const cat = document.getElementById('category');
